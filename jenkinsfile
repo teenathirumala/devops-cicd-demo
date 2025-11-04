@@ -1,0 +1,107 @@
+pipeline {
+agent any
+
+
+environment {
+REGISTRY = 'docker.io'
+DOCKERHUB_REPO = 'your-dockerhub-username/flask-mysql-demo'
+IMAGE_TAG = "${env.BUILD_NUMBER}"
+}
+
+
+triggers {
+// GitHub webhook will hit /github-webhook/; add this so Jenkins also scans periodically
+pollSCM('H/10 * * * *')
+}
+
+
+stages {
+stage('Checkout') {
+steps {
+checkout scm
+}
+}
+
+
+stage('Build Image') {
+steps {
+script {
+sh "docker build -t ${DOCKERHUB_REPO}:${IMAGE_TAG} -t ${DOCKERHUB_REPO}:latest -f app/Dockerfile ."
+}
+}
+}
+
+
+stage('Test Container') {
+steps {
+script {
+// Run container detached, hit /health, then clean up
+sh '''
+set -eux
+docker run -d --rm --name app-test -p 5000:5000 \
+-e MYSQL_HOST=host.docker.internal \
+-e MYSQL_PORT=3306 \
+-e MYSQL_USER=appuser \
+-e MYSQL_PASSWORD=apppassword \
+-e MYSQL_DATABASE=appdb \
+${DOCKERHUB_REPO}:${IMAGE_TAG}
+
+
+# Give it a moment to start
+sleep 5
+curl -f http://localhost:5000/health
+
+
+docker stop app-test
+'''
+}
+}
+}
+
+
+stage('Login & Push') {
+steps {
+withCredentials([usernamePassword(credentialsId: 'dockerhub-creds', passwordVariable: 'DOCKERHUB_PASS', usernameVariable: 'DOCKERHUB_USER')]) {
+sh '''
+echo "$DOCKERHUB_PASS" | docker login -u "$DOCKERHUB_USER" --password-stdin
+docker push ${DOCKERHUB_REPO}:${IMAGE_TAG}
+docker push ${DOCKERHUB_REPO}:latest
+docker logout
+'''
+}
+}
+}
+
+
+stage('Optional Deploy') {
+when { expression { return env.DEPLOY_TARGET?.trim() } }
+steps {
+// Example: SSH into a host, pull & restart
+sshagent (credentials: ['deploy-ssh-key']) {
+sh '''
+ssh -o StrictHostKeyChecking=no user@your-server << 'EOF'
+set -eux
+docker pull ${DOCKERHUB_REPO}:latest
+docker rm -f demo-flask || true
+docker run -d --name demo-flask -p 80:5000 \
+-e MYSQL_HOST=db.internal \
+-e MYSQL_PORT=3306 \
+-e MYSQL_USER=appuser \
+-e MYSQL_PASSWORD=apppassword \
+-e MYSQL_DATABASE=appdb \
+${DOCKERHUB_REPO}:latest
+EOF
+'''
+}
+}
+}
+}
+
+
+post {
+always {
+sh 'docker system prune -f || true'
+}
+}
+}
+
